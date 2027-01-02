@@ -14,6 +14,7 @@ Author: Adaptive Rotation Strategy Team
 Version: 1.2.1
 """
 
+import logging
 import pandas as pd
 import numpy as np
 from pathlib import Path
@@ -28,6 +29,44 @@ from .utils.calendar_utils import (
     align_to_trading_day,
 )
 from .config_loader import AdaptiveRotationConfig
+
+logger = logging.getLogger(__name__)
+
+_REQUIRED_DAILY_COLS = ["date", "open", "high", "low", "close", "volume"]
+_WEEKLY_OHLCV_COLS = ["open", "high", "low", "close", "volume"]
+_PRICE_COLS = ["open", "high", "low", "close"]
+_DAY_NS = 86_400_000_000_000
+
+
+def _index_to_utc_int64(idx: pd.DatetimeIndex) -> Tuple[np.ndarray, str]:
+    """Return (int64 array in idx's native unit, unit str), normalizing tz to UTC naive only if needed."""
+    if idx.tz is not None:
+        idx = idx.tz_convert("UTC").tz_localize(None)
+    return idx.asi8, idx.unit
+
+
+def _timestamp_to_utc_int64(ts: Union[str, pd.Timestamp], unit: str = "ns") -> int:
+    """Convert a date-like scalar to UTC-normalized int64 in ``unit``."""
+    t = pd.Timestamp(ts)
+    if pd.isna(t):
+        raise ValueError(f"Invalid timestamp: {ts!r}")
+    if t.tzinfo is not None:
+        t = t.tz_convert("UTC").tz_localize(None)
+    return int(np.datetime64(t.to_datetime64(), unit).astype(np.int64))
+
+
+def _searchsorted_index(idx: pd.DatetimeIndex, ts: Union[str, pd.Timestamp], side: str) -> int:
+    """O(log T) binary search on DatetimeIndex without allocating a unit-converted index copy."""
+    unit = idx.unit
+    if isinstance(ts, pd.Timestamp) and ts.tzinfo is None and idx.tz is None:
+        val = int(np.datetime64(ts.to_datetime64(), unit).astype(np.int64))
+        return int(np.searchsorted(idx.asi8, val, side=side))
+    if isinstance(ts, pd.Timestamp) and ts.tzinfo is not None and idx.tz is not None:
+        ts_u = ts.tz_convert(idx.tz)
+        val = int(np.datetime64(ts_u.to_datetime64(), unit).astype(np.int64))
+        return int(np.searchsorted(idx.asi8, val, side=side))
+    arr, unit = _index_to_utc_int64(idx)
+    return int(np.searchsorted(arr, _timestamp_to_utc_int64(ts, unit=unit), side=side))
 
 
 # ============================================================================
@@ -70,33 +109,46 @@ def load_daily_csv(
     try:
         # Load CSV
         df = pd.read_csv(csv_path)
-        
+
         # Validate columns
-        required_cols = ["date", "open", "high", "low", "close", "volume"]
-        if not all(col in df.columns for col in required_cols):
+        if not all(col in df.columns for col in _REQUIRED_DAILY_COLS):
             raise ValueError(f"Missing required columns in {symbol} data")
-        
-        # Parse dates and set as index
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.set_index("date").sort_index()
-        
-        # Filter date range if specified
-        if start_date is not None:
-            df = df[df.index >= pd.Timestamp(start_date)]
-        if end_date is not None:
-            df = df[df.index <= pd.Timestamp(end_date)]
-        
+
+        # Parse dates safely across mixed string/tz formats and sort chronologically
+        parsed_dates = pd.to_datetime(df["date"], format="mixed", utc=True, errors="coerce")
+        if parsed_dates.isna().any():
+            raise ValueError(f"Invalid date values in {symbol} data")
+        dt_idx = pd.DatetimeIndex(parsed_dates)
+        if dt_idx.tz is not None:
+            dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
+        df = df.drop(columns=["date"])
+        df.index = dt_idx
+        if not df.index.is_monotonic_increasing:
+            df = df.sort_index()
+
+        # Filter date range via O(log T) binary search on native int64 timestamps
+        if start_date is not None or end_date is not None:
+            lo = 0 if start_date is None else _searchsorted_index(df.index, start_date, side="left")
+            hi = len(df) if end_date is None else _searchsorted_index(df.index, end_date, side="right")
+            df = df.iloc[lo:hi].copy()
+
         # Validate data
         if df.empty:
             raise ValueError(f"No data for {symbol} in specified date range")
-        
-        # Check for negative prices/volume (data quality)
-        if (df[["open", "high", "low", "close"]] < 0).any().any():
-            warnings.warn(f"Negative prices detected in {symbol}, setting to NaN")
-            df.loc[(df[["open", "high", "low", "close"]] < 0).any(axis=1)] = np.nan
-        
+
+        # Check for negative prices (only sanitize offending OHLC entries, preserving volume/extra cols)
+        price_arr = df[_PRICE_COLS].to_numpy(dtype=np.float64, copy=True)
+        neg_mask = price_arr < 0.0
+        if neg_mask.any():
+            logger.warning("Negative prices detected in %s, setting to NaN", symbol)
+            price_arr[neg_mask] = np.nan
+            for col_i, col_name in enumerate(_PRICE_COLS):
+                df[col_name] = price_arr[:, col_i]
+
         return df
-        
+
+    except ValueError:
+        raise
     except Exception as e:
         raise ValueError(f"Failed to load {symbol}: {e}")
 
@@ -186,41 +238,146 @@ def aggregate_daily_to_weekly(
     """
     if method not in ["last_available", "strict"]:
         raise ValueError(f"Invalid method: {method}")
-    
-    # Initialize result with NaN
-    weekly_df = pd.DataFrame(
-        index=week_end_dates,
-        columns=["open", "high", "low", "close", "volume"]
-    )
-    
-    if method == "last_available":
-        # For each week end, aggregate data from its ISO week (Monday..week_end)
-        for i, week_end in enumerate(week_end_dates):
-            week_monday = week_end - pd.Timedelta(days=week_end.weekday())
-            if i == 0:
-                week_start = week_monday
-            else:
-                prev_week_end = week_end_dates[i - 1]
-                week_start = max(week_monday, prev_week_end + pd.Timedelta(days=1))
 
-            # Get data for this week (from week_start up to and including week_end)
-            week_data = daily_df[(daily_df.index >= week_start) &
-                                 (daily_df.index <= week_end)]
-            
-            if not week_data.empty:
-                weekly_df.loc[week_end, "open"] = week_data.iloc[0]["open"]
-                weekly_df.loc[week_end, "high"] = week_data["high"].max()
-                weekly_df.loc[week_end, "low"] = week_data["low"].min()
-                weekly_df.loc[week_end, "close"] = week_data.iloc[-1]["close"]
-                weekly_df.loc[week_end, "volume"] = week_data["volume"].sum()
-    
-    elif method == "strict":
-        # Only use data points that exactly match week end dates
-        for week_end in week_end_dates:
-            if week_end in daily_df.index:
-                weekly_df.loc[week_end] = daily_df.loc[week_end]
-    
-    return weekly_df.astype(float)
+    n_weeks = len(week_end_dates)
+    if n_weeks == 0:
+        return pd.DataFrame(
+            {col: pd.Series(dtype=np.float64) for col in _WEEKLY_OHLCV_COLS},
+            index=week_end_dates,
+        )
+
+    open_out = np.full(n_weeks, np.nan, dtype=np.float64)
+    high_out = np.full(n_weeks, np.nan, dtype=np.float64)
+    low_out = np.full(n_weeks, np.nan, dtype=np.float64)
+    close_out = np.full(n_weeks, np.nan, dtype=np.float64)
+    vol_out = np.full(n_weeks, np.nan, dtype=np.float64)
+
+    n_days = len(daily_df)
+    if n_days > 0:
+        if not isinstance(daily_df.index, pd.DatetimeIndex):
+            daily_df = daily_df.copy()
+            daily_df.index = pd.to_datetime(daily_df.index)
+        if not daily_df.index.is_monotonic_increasing:
+            daily_df = daily_df.sort_index()
+
+        is_sorted_weeks = isinstance(week_end_dates, pd.DatetimeIndex) and week_end_dates.is_monotonic_increasing
+        w_idx = week_end_dates if is_sorted_weeks else pd.DatetimeIndex(week_end_dates).sort_values()
+
+        day_arr, day_unit = _index_to_utc_int64(daily_df.index)
+        if w_idx.tz is None and w_idx.unit == day_unit:
+            week_arr = w_idx.asi8
+        else:
+            week_arr, _ = _index_to_utc_int64(w_idx)
+            if w_idx.unit != day_unit:
+                week_arr = w_idx.as_unit(day_unit).asi8
+
+        open_arr = daily_df["open"].to_numpy(dtype=np.float64, copy=False)
+        high_arr = daily_df["high"].to_numpy(dtype=np.float64, copy=False)
+        low_arr = daily_df["low"].to_numpy(dtype=np.float64, copy=False)
+        close_arr = daily_df["close"].to_numpy(dtype=np.float64, copy=False)
+        vol_arr = daily_df["volume"].to_numpy(dtype=np.float64, copy=False)
+
+        if method == "last_available":
+            # ISO Monday 00:00 of each week_end, clamped to prev_week_end + 1 day
+            norm_idx = w_idx.tz_convert("UTC").tz_localize(None) if w_idx.tz is not None else w_idx
+            unit_per_day = 86_400 * (10 ** (9 if day_unit == "ns" else 6 if day_unit == "us" else 3 if day_unit == "ms" else 0))
+            monday_raw = norm_idx.normalize().as_unit(day_unit).asi8 - (
+                norm_idx.day_of_week.to_numpy(dtype=np.int64) * unit_per_day
+            )
+            start_raw = monday_raw.copy()
+            if n_weeks > 1:
+                np.maximum(start_raw[1:], week_arr[:-1] + unit_per_day, out=start_raw[1:])
+
+            left = np.searchsorted(day_arr, start_raw, side="left")
+            right = np.searchsorted(day_arr, week_arr, side="right")
+            non_empty = left < right
+
+            if non_empty.any():
+                l_ne = left[non_empty]
+                r_ne = right[non_empty]
+                last_end = int(r_ne[-1])
+
+                open_out[non_empty] = open_arr[l_ne]
+                close_out[non_empty] = close_arr[r_ne - 1]
+
+                if len(l_ne) == 1:
+                    s0, e0 = int(l_ne[0]), int(r_ne[0])
+                    high_out[non_empty] = np.fmax.reduce(high_arr[s0:e0])
+                    low_out[non_empty] = np.fmin.reduce(low_arr[s0:e0])
+                    vol_out[non_empty] = float(np.nansum(vol_arr[s0:e0]))
+                else:
+                    # Zero-copy view truncated at last_end so reduceat's final slice is exact
+                    h_view = high_arr[:last_end]
+                    l_view = low_arr[:last_end]
+                    v_view = vol_arr[:last_end]
+
+                    if np.array_equal(l_ne[1:], r_ne[:-1]):
+                        high_out[non_empty] = np.fmax.reduceat(h_view, l_ne)
+                        low_out[non_empty] = np.fmin.reduceat(l_view, l_ne)
+                        vol_out[non_empty] = np.add.reduceat(
+                            np.where(np.isnan(v_view), 0.0, v_view), l_ne
+                        )
+                    else:
+                        # Difference-array mask for skipped daily bars between weeks (e.g., excluded Sundays)
+                        diff = np.zeros(last_end + 1, dtype=np.int32)
+                        g_starts = r_ne[:-1]
+                        g_ends = l_ne[1:]
+                        has_gap = g_starts < g_ends
+                        np.add.at(diff, g_starts[has_gap], 1)
+                        np.add.at(diff, g_ends[has_gap], -1)
+                        gap_mask = np.cumsum(diff[:-1]) > 0
+
+                        h_clean = np.where(gap_mask, -np.inf, h_view)
+                        h_res = np.fmax.reduceat(h_clean, l_ne)
+                        if np.isneginf(h_res).any():
+                            h_exact = np.fmax.reduceat(np.where(gap_mask, np.nan, h_view), l_ne)
+                            inf_sel = np.isneginf(h_res)
+                            h_res = np.where(inf_sel, h_exact, h_res)
+                        high_out[non_empty] = h_res
+
+                        l_clean = np.where(gap_mask, np.inf, l_view)
+                        l_res = np.fmin.reduceat(l_clean, l_ne)
+                        if np.isposinf(l_res).any():
+                            l_exact = np.fmin.reduceat(np.where(gap_mask, np.nan, l_view), l_ne)
+                            inf_sel = np.isposinf(l_res)
+                            l_res = np.where(inf_sel, l_exact, l_res)
+                        low_out[non_empty] = l_res
+
+                        v_clean = np.where(gap_mask | np.isnan(v_view), 0.0, v_view)
+                        vol_out[non_empty] = np.add.reduceat(v_clean, l_ne)
+
+        else:  # method == "strict"
+            left = np.searchsorted(day_arr, week_arr, side="left")
+            right = np.searchsorted(day_arr, week_arr, side="right")
+            matched = left < right
+            if matched.any():
+                pos = right[matched] - 1  # keep last if duplicate timestamps exist
+                open_out[matched] = open_arr[pos]
+                high_out[matched] = high_arr[pos]
+                low_out[matched] = low_arr[pos]
+                close_out[matched] = close_arr[pos]
+                vol_out[matched] = vol_arr[pos]
+
+        if not is_sorted_weeks:
+            order = np.argsort(pd.DatetimeIndex(week_end_dates).asi8, kind="mergesort")
+            inv_order = np.empty_like(order)
+            inv_order[order] = np.arange(n_weeks)
+            open_out = open_out[inv_order]
+            high_out = high_out[inv_order]
+            low_out = low_out[inv_order]
+            close_out = close_out[inv_order]
+            vol_out = vol_out[inv_order]
+
+    return pd.DataFrame(
+        {
+            "open": open_out,
+            "high": high_out,
+            "low": low_out,
+            "close": close_out,
+            "volume": vol_out,
+        },
+        index=week_end_dates,
+    )
 
 
 def aggregate_multiple_symbols_to_weekly(
@@ -292,63 +449,95 @@ def align_symbols_to_common_dates(
     """
     if not data:
         raise ValueError("No data provided")
-    
-    # Find union of all dates
-    all_dates = pd.DatetimeIndex([])
-    for df in data.values():
-        all_dates = all_dates.union(df.index)
-    
-    all_dates = all_dates.sort_values()
-    
+    if fill_method not in ("forward", "drop", "none"):
+        raise ValueError(f"Invalid fill_method: {fill_method}")
+
+    # Single-pass union of all date indices in native resolution (no unit-conversion copies)
+    dfs = list(data.values())
+    if all(isinstance(df.index, pd.DatetimeIndex) for df in dfs):
+        first_idx = dfs[0].index
+        first_tz = first_idx.tz
+        first_unit = first_idx.unit
+        if all(df.index.tz == first_tz and df.index.unit == first_unit for df in dfs[1:]):
+            if len(dfs) == 1:
+                all_dates = first_idx.unique().sort_values()
+            else:
+                union_vals = np.unique(np.concatenate([df.index.asi8 for df in dfs]))
+                all_dates = pd.DatetimeIndex(
+                    union_vals.view(f"datetime64[{first_unit}]"), tz=first_tz
+                )
+        elif all(df.index.tz == first_tz for df in dfs[1:]):
+            union_ns = np.unique(
+                np.concatenate([df.index.as_unit("ns").asi8 for df in dfs])
+            )
+            all_dates = pd.DatetimeIndex(
+                union_ns.view("datetime64[ns]"), tz=first_tz
+            ).as_unit(first_unit)
+        else:
+            all_dates = pd.DatetimeIndex([])
+            for df in dfs:
+                all_dates = all_dates.union(df.index)
+            all_dates = all_dates.sort_values()
+    else:
+        all_dates = pd.DatetimeIndex([])
+        for df in dfs:
+            all_dates = all_dates.union(df.index)
+        all_dates = all_dates.sort_values()
+
     if all_dates.empty:
         raise ValueError("No common dates found")
-    
-    # Reindex all symbols to common dates
-    aligned_data = {}
-    
-    for symbol, df in data.items():
-        # Reindex to all_dates
-        aligned_df = df.reindex(all_dates)
-        
-        # Apply fill method
-        if fill_method == "forward":
-            if max_fill_gaps > 0:
-                # Limit forward fill to max_fill_gaps
-                aligned_df = aligned_df.ffill(limit=max_fill_gaps)
-            else:
-                # No limit on forward fill
-                aligned_df = aligned_df.ffill()
-        elif fill_method == "drop":
-            # Will drop dates with NaN later
-            pass
-        elif fill_method == "none":
-            # Keep NaN as is
-            pass
-        else:
-            raise ValueError(f"Invalid fill_method: {fill_method}")
-        
-        aligned_data[symbol] = aligned_df
-    
-    # If drop method, find dates where all symbols have data
+
     if fill_method == "drop":
-        # Find dates with complete data across all symbols
-        valid_mask = pd.Series(True, index=all_dates)
-        for df in aligned_data.values():
-            valid_mask &= df.notna().all(axis=1)
-        
-        common_dates = all_dates[valid_mask]
-        if common_dates.empty:
+        n_dates = len(all_dates)
+        all_vals = all_dates.asi8 if isinstance(all_dates, pd.DatetimeIndex) else None
+        valid_mask = np.ones(n_dates, dtype=bool)
+        for df in dfs:
+            if not valid_mask.any():
+                raise ValueError("No common dates found")
+            if not df.index.is_unique:
+                row_valid = df.reindex(all_dates).notna().all(axis=1).to_numpy()
+                valid_mask &= row_valid
+                continue
+            row_valid = df.notna().all(axis=1).to_numpy(dtype=bool)
+            if row_valid.all() and len(df) == n_dates and df.index.equals(all_dates):
+                continue
+            if (
+                all_vals is not None
+                and isinstance(df.index, pd.DatetimeIndex)
+                and df.index.tz == all_dates.tz
+                and df.index.unit == all_dates.unit
+            ):
+                sym_mask = np.zeros(n_dates, dtype=bool)
+                if row_valid.any():
+                    df_vals = df.index.asi8[row_valid]
+                    pos = np.searchsorted(all_vals, df_vals)
+                    in_bounds = (pos >= 0) & (pos < n_dates)
+                    pos = pos[in_bounds]
+                    pos = pos[all_vals[pos] == df_vals[in_bounds]]
+                    sym_mask[pos] = True
+                valid_mask &= sym_mask
+            else:
+                valid_mask &= df.reindex(all_dates).notna().all(axis=1).to_numpy()
+
+        if not valid_mask.any():
             raise ValueError("No common dates found")
 
-        # Filter all DataFrames to common dates
+        common_dates = all_dates[valid_mask]
         aligned_data = {
-            symbol: df.loc[common_dates]
-            for symbol, df in aligned_data.items()
+            symbol: df.reindex(common_dates)
+            for symbol, df in data.items()
         }
-    else:
-        common_dates = all_dates
-    
-    return aligned_data, common_dates
+        return aligned_data, common_dates
+
+    # fill_method in ("forward", "none"): single reindex per symbol
+    aligned_data = {}
+    for symbol, df in data.items():
+        aligned_df = df.reindex(all_dates)
+        if fill_method == "forward":
+            aligned_df = aligned_df.ffill(limit=max_fill_gaps) if max_fill_gaps > 0 else aligned_df.ffill()
+        aligned_data[symbol] = aligned_df
+
+    return aligned_data, all_dates
 
 
 # ============================================================================
@@ -384,28 +573,32 @@ def get_data_as_of_date(
         >>> # Get last 26 weeks of data up to 2024-02-01
         >>> data_slice = get_data_as_of_date(data, "2024-02-01", lookback_periods=26)
     """
-    as_of_date = pd.Timestamp(as_of_date)
-    
+    side = "right" if include_as_of_date else "left"
+
     sliced_data = {}
-    
     for symbol, df in data.items():
-        # Filter to dates <= as_of_date
-        if include_as_of_date:
-            mask = df.index <= as_of_date
+        n = len(df)
+        if n == 0 or (lookback_periods is not None and lookback_periods <= 0):
+            sliced_data[symbol] = df.iloc[0:0].copy()
+            continue
+
+        idx = df.index
+        if not isinstance(idx, pd.DatetimeIndex):
+            idx = pd.to_datetime(idx)
+            df = df.set_axis(idx)
+
+        if not idx.is_monotonic_increasing:
+            df = df.sort_index()
+            idx = df.index
+
+        hi = _searchsorted_index(idx, as_of_date, side=side)
+        if hi == 0:
+            sliced_data[symbol] = df.iloc[0:0].copy()
+        elif lookback_periods is None or lookback_periods >= hi:
+            sliced_data[symbol] = df.iloc[0:hi].copy()
         else:
-            mask = df.index < as_of_date
-        
-        sliced_df = df[mask].copy()
-        
-        # Apply lookback if specified
-        if lookback_periods is not None:
-            if lookback_periods <= 0:
-                sliced_df = sliced_df.iloc[0:0]
-            else:
-                sliced_df = sliced_df.tail(lookback_periods)
-        
-        sliced_data[symbol] = sliced_df
-    
+            sliced_data[symbol] = df.iloc[hi - lookback_periods : hi].copy()
+
     return sliced_data
 
 
@@ -434,18 +627,27 @@ def validate_sufficient_history(
         >>> if not is_valid:
         ...     print(f"Insufficient data for: {missing}")
     """
-    as_of_date = pd.Timestamp(as_of_date)
     insufficient = []
-    
+
     for symbol, df in data.items():
-        # Count periods up to as_of_date
-        available_periods = (df.index <= as_of_date).sum()
-        
+        if len(df) < min_periods:
+            insufficient.append(symbol)
+            continue
+
+        idx = df.index
+        if not isinstance(idx, pd.DatetimeIndex):
+            idx = pd.to_datetime(idx)
+        if idx.is_monotonic_increasing:
+            available_periods = _searchsorted_index(idx, as_of_date, side="right")
+        else:
+            arr, unit = _index_to_utc_int64(idx)
+            available_periods = int((arr <= _timestamp_to_utc_int64(as_of_date, unit=unit)).sum())
+
         if available_periods < min_periods:
             insufficient.append(symbol)
-    
+
     is_valid = len(insufficient) == 0
-    
+
     return is_valid, insufficient
 
 
@@ -631,27 +833,31 @@ class DataPreprocessor:
         """
         if self.daily_data is None:
             raise RuntimeError("Daily data not loaded. Call load_and_prepare() first.")
-        
-        as_of_ts = pd.Timestamp(as_of_date)
-        
+
         # Get symbols to extract
         symbols_to_extract = symbols if symbols is not None else list(self.daily_data.keys())
-        
-        # Extract daily close prices
+
+        # Extract daily close prices via O(log T) binary search
         daily_prices = {}
         for symbol in symbols_to_extract:
-            if symbol not in self.daily_data:
+            df = self.daily_data.get(symbol)
+            if df is None or df.empty or "close" not in df.columns:
                 continue
-            
-            df = self.daily_data[symbol]
-            # Filter up to as_of_date
-            df_slice = df[df.index <= as_of_ts]
-            
-            if not df_slice.empty and 'close' in df_slice.columns:
-                daily_prices[symbol] = df_slice['close']
-        
+
+            idx = df.index
+            if not isinstance(idx, pd.DatetimeIndex):
+                idx = pd.to_datetime(idx)
+                df = df.set_axis(idx)
+            if not idx.is_monotonic_increasing:
+                df = df.sort_index()
+                idx = df.index
+
+            hi = _searchsorted_index(idx, as_of_date, side="right")
+            if hi > 0:
+                daily_prices[symbol] = df.iloc[:hi]["close"]
+
         return daily_prices
-    
+
     def has_sufficient_history(
         self,
         as_of_date: Union[str, pd.Timestamp],
@@ -659,45 +865,46 @@ class DataPreprocessor:
     ) -> bool:
         """
         Check if sufficient history exists as of date
-        
+
         Args:
             as_of_date: Date to check
             min_weeks: Minimum weeks required (defaults to config setting)
-        
+
         Returns:
             True if all symbols have sufficient history
-        
+
         Raises:
             RuntimeError: If data not loaded yet
         """
         if self.weekly_data is None:
             raise RuntimeError("Data not loaded. Call load_and_prepare() first.")
-        
-        min_weeks = min_weeks or self.config.history.minimum_history_weeks
-        
+
+        if min_weeks is None:
+            min_weeks = self.config.history.minimum_history_weeks
+
         is_valid, _ = validate_sufficient_history(
             data=self.weekly_data,
             min_periods=min_weeks,
             as_of_date=as_of_date,
         )
-        
+
         return is_valid
-    
+
     def get_available_date_range(self) -> Tuple[pd.Timestamp, pd.Timestamp]:
         """
         Get available date range after alignment
-        
+
         Returns:
             (start_date, end_date)
-        
+
         Raises:
             RuntimeError: If data not loaded yet
         """
-        if self.common_dates is None:
+        if self.common_dates is None or len(self.common_dates) == 0:
             raise RuntimeError("Data not loaded. Call load_and_prepare() first.")
-        
+
         return self.common_dates[0], self.common_dates[-1]
-    
+
     def get_weekly_returns(
         self,
         as_of_date: Optional[Union[str, pd.Timestamp]] = None,
@@ -705,33 +912,78 @@ class DataPreprocessor:
     ) -> Dict[str, pd.Series]:
         """
         Calculate weekly returns for all symbols
-        
+
         Args:
             as_of_date: Optional cut-off date
             lookback_periods: Optional lookback window
-        
+
         Returns:
             Dict mapping symbol → returns Series
-        
+
         Raises:
             RuntimeError: If data not loaded yet
         """
         if self.weekly_data is None:
             raise RuntimeError("Data not loaded. Call load_and_prepare() first.")
-        
-        # Get data slice up to as_of_date (apply lookback after pct_change)
-        if as_of_date is not None:
-            data = self.get_data_as_of(as_of_date, lookback_periods=None)
-        else:
-            data = self.weekly_data
 
-        # Calculate returns and apply return lookback window
-        returns = {}
-        for symbol, df in data.items():
-            ret = df["close"].pct_change()
+        if lookback_periods is not None and lookback_periods <= 0:
+            return {
+                symbol: pd.Series(dtype=np.float64, index=df.index[0:0], name="close")
+                for symbol, df in self.weekly_data.items()
+            }
+
+        returns: Dict[str, pd.Series] = {}
+
+        for symbol, df in self.weekly_data.items():
+            n = len(df)
+            if n == 0:
+                returns[symbol] = pd.Series(dtype=np.float64, index=df.index[0:0], name="close")
+                continue
+
+            idx = df.index
+            if as_of_date is not None:
+                if not isinstance(idx, pd.DatetimeIndex):
+                    idx = pd.to_datetime(idx)
+                    df = df.set_axis(idx)
+                if not idx.is_monotonic_increasing:
+                    df = df.sort_index()
+                    idx = df.index
+                hi = _searchsorted_index(idx, as_of_date, side="right")
+            else:
+                hi = n
+
+            if hi == 0:
+                returns[symbol] = pd.Series(dtype=np.float64, index=idx[0:0], name="close")
+                continue
+
             if lookback_periods is not None:
-                ret = ret.iloc[0:0] if lookback_periods <= 0 else ret.tail(lookback_periods)
-            returns[symbol] = ret
+                lo = max(0, hi - (lookback_periods + 1))
+            else:
+                lo = 0
+
+            if hi - lo <= 1:
+                returns[symbol] = pd.Series(
+                    dtype=np.float64,
+                    index=idx[lo + 1 : hi],
+                    name="close",
+                )
+                continue
+
+            close_arr = df["close"].to_numpy(dtype=np.float64, copy=False)[lo:hi]
+            prev = close_arr[:-1]
+            curr = close_arr[1:]
+            ret_arr = np.empty(len(curr), dtype=np.float64)
+            nz = prev != 0.0
+            ret_arr[nz] = (curr[nz] - prev[nz]) / prev[nz]
+            if not nz.all():
+                z = ~nz
+                ret_arr[z] = np.where(curr[z] == 0.0, np.nan, np.sign(curr[z]) * np.inf)
+            sub_idx = pd.DatetimeIndex(
+                idx.asi8[lo + 1 : hi].view(f"datetime64[{idx.unit}]"),
+                tz=idx.tz,
+                name=idx.name,
+            )
+            returns[symbol] = pd.Series(ret_arr, index=sub_idx, name="close", copy=False)
 
         return returns
 
