@@ -60,10 +60,13 @@ from scipy.optimize import minimize
 
 import os
 import sys
+
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
-print(f"project_root: {project_root}")
-sys.path.insert(0, project_root)
-sys.path.insert(0, os.path.join(project_root, 'src'))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+src_root = os.path.join(project_root, 'src')
+if src_root not in sys.path:
+    sys.path.insert(0, src_root)
 from src.strategies.base_strategy import BaseStrategy, StrategyConfig, StrategyResult
 from src.data.data_fetcher import fetch_sp500_tickers, fetch_fundamental_data
 
@@ -81,6 +84,8 @@ class MLStockSelectionStrategy(BaseStrategy):
             config: Strategy configuration
         """
         super().__init__(config)
+        if not hasattr(self, 'logger') or self.logger is None:
+            self.logger = logger
 
     @staticmethod
     def _water_fill_arrays(
@@ -239,8 +244,7 @@ class MLStockSelectionStrategy(BaseStrategy):
         missing_sentinel = object()
         sector_series = weights_df['sector']
         group_pos_map: Dict[Any, List[int]] = {}
-        for pos in range(len(weights_df)):
-            sec = sector_series.iloc[pos]
+        for pos, sec in enumerate(sector_series.tolist()):
             key = (missing_sentinel, pos) if pd.isna(sec) else sec
             group_pos_map.setdefault(key, []).append(pos)
 
@@ -295,120 +299,166 @@ class MLStockSelectionStrategy(BaseStrategy):
             包含 ['gvkey', 'weight'] 的 DataFrame
         """
         try:
+            if lookback_periods <= 0 or len(selected_gvkeys) == 0:
+                return self._compute_equal_weights(selected_gvkeys)
+
             # 确定股票标识列
-            ticker_col = 'gvkey' if 'gvkey' in price_data.columns else 'tic'
-            
+            ticker_col = 'gvkey' if 'gvkey' in price_data.columns else ('tic' if 'tic' in price_data.columns else None)
+            if ticker_col is None:
+                self.logger.warning("价格数据缺少 gvkey/tic 列，回退到等权重")
+                return self._compute_equal_weights(selected_gvkeys)
+
             # 确定日期列和价格列
             if 'datadate' in price_data.columns and 'adj_close_q' in price_data.columns:
-                # 季度基本面数据
                 date_col = 'datadate'
                 price_col = 'adj_close_q'
                 self.logger.info("使用基本面数据中的季度价格（adj_close_q）计算最小方差权重")
             elif 'date' in price_data.columns:
-                # 日度价格数据
                 date_col = 'date'
-                price_col = 'close' if 'close' in price_data.columns else 'adj_close'
+                price_col = 'close' if 'close' in price_data.columns else ('adj_close' if 'adj_close' in price_data.columns else None)
+                if price_col is None:
+                    self.logger.warning("价格数据缺少 close/adj_close 列，回退到等权重")
+                    return self._compute_equal_weights(selected_gvkeys)
                 self.logger.info(f"使用日度价格数据（{price_col}）计算最小方差权重")
             else:
                 self.logger.warning("价格数据格式不符合要求，回退到等权重")
                 return self._compute_equal_weights(selected_gvkeys)
-            
-            # 筛选选中的股票
-            selected_prices = price_data[price_data[ticker_col].isin(selected_gvkeys)].copy()
-            
-            if len(selected_prices) == 0:
+
+            # 只抽取所需 3 列并过滤选中股票，避免复制无关列
+            selected_set = set(selected_gvkeys)
+            sub = price_data[[date_col, ticker_col, price_col]]
+            mask_tic = sub[ticker_col].isin(selected_set).to_numpy()
+            if not mask_tic.any():
                 self.logger.warning("无价格数据，回退到等权重")
                 return self._compute_equal_weights(selected_gvkeys)
-            
-            # 确保日期列是datetime类型
-            selected_prices[date_col] = pd.to_datetime(selected_prices[date_col])
-            selected_prices = selected_prices.sort_values(date_col)
-            
-            # 取最近的 lookback_periods 期
-            # 对于季度数据，这意味着最近N个季度；对于日度数据，意味着最近N天
-            unique_dates = selected_prices[date_col].unique()
-            if len(unique_dates) > lookback_periods:
-                cutoff_date = sorted(unique_dates)[-lookback_periods]
-                selected_prices = selected_prices[selected_prices[date_col] >= cutoff_date]
-            
-            # 透视为宽表格式：date x ticker
-            pivot_prices = selected_prices.pivot_table(
-                index=date_col, 
-                columns=ticker_col, 
-                values=price_col, 
-                aggfunc='last'
-            )
-            
-            # 计算收益率
-            returns = pivot_prices.pct_change().dropna()
-            
-            # 最小数据点要求：至少3个观测期（可以是3个季度或3个交易日）
-            min_periods = 3
-            if len(returns) < min_periods:
-                self.logger.warning(f"收益率数据不足（{len(returns)}期），至少需要{min_periods}期，回退到等权重")
+
+            raw_dates_col = sub[date_col].iloc[mask_tic]
+            if pd.api.types.is_datetime64_any_dtype(raw_dates_col.dtype):
+                dt_idx = pd.DatetimeIndex(raw_dates_col)
+            else:
+                dt_idx = pd.DatetimeIndex(pd.to_datetime(raw_dates_col, format="mixed", errors="coerce"))
+            valid_dt = ~dt_idx.isna()
+            if not valid_dt.any():
+                self.logger.warning("无有效日期价格数据，回退到等权重")
                 return self._compute_equal_weights(selected_gvkeys)
-            
-            # 处理缺失值：只保留数据完整的股票
-            valid_cols = returns.columns[returns.notna().all()]
-            if len(valid_cols) == 0:
+
+            if dt_idx.tz is not None:
+                dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
+            unit = dt_idx.unit
+            dates_i8 = dt_idx.asi8[valid_dt]
+            tics_valid = sub[ticker_col].iloc[mask_tic].to_numpy()[valid_dt]
+            px_valid = pd.to_numeric(sub[price_col].iloc[mask_tic], errors="coerce").to_numpy(dtype=np.float64, copy=False)[valid_dt]
+
+            # 按时间排序并取最近 lookback_periods 个唯一交易日
+            unique_dates = np.unique(dates_i8)
+            if len(unique_dates) > lookback_periods:
+                cutoff_i8 = unique_dates[-lookback_periods]
+                in_win = dates_i8 >= cutoff_i8
+                dates_i8 = dates_i8[in_win]
+                tics_valid = tics_valid[in_win]
+                px_valid = px_valid[in_win]
+                n_dates_win = min(len(unique_dates), lookback_periods)
+            else:
+                n_dates_win = len(unique_dates)
+
+            if n_dates_win < 4:
+                # 至少需要 4 个价格点以产生 >=3 个收益率观测期
+                self.logger.warning("收益率数据不足，至少需要3期，回退到等权重")
+                return self._compute_equal_weights(selected_gvkeys)
+
+            # 透视为宽表（保持 last 顺序：按时间稳定排序后去重保留最后一条）
+            order = np.argsort(dates_i8, kind="mergesort")
+            win_df = pd.DataFrame(
+                {
+                    "d": dates_i8[order],
+                    "t": tics_valid[order],
+                    "p": px_valid[order],
+                }
+            )
+            win_df = win_df.drop_duplicates(subset=["d", "t"], keep="last")
+            pivot_prices = win_df.pivot(index="d", columns="t", values="p")
+
+            # 向量化收益率计算（仅在整列全 NaN 时丢弃日期，不因单只新股缺失抹掉历史）
+            px_mat = pivot_prices.to_numpy(dtype=np.float64, copy=False)
+            ret_mat = np.full_like(px_mat, np.nan)
+            prev_px = px_mat[:-1]
+            curr_px = px_mat[1:]
+            nz = prev_px != 0.0
+            np.divide(curr_px - prev_px, prev_px, out=ret_mat[1:], where=nz)
+
+            # 丢弃全 NaN 行，再保留所有行均有有限值的股票列
+            non_empty_rows = ~np.isnan(ret_mat[1:]).all(axis=1)
+            ret_mat = ret_mat[1:][non_empty_rows]
+            if len(ret_mat) < 3:
+                self.logger.warning(f"收益率数据不足（{len(ret_mat)}期），至少需要3期，回退到等权重")
+                return self._compute_equal_weights(selected_gvkeys)
+
+            complete_col_mask = ~np.isnan(ret_mat).any(axis=0)
+            if not complete_col_mask.any():
                 self.logger.warning("无完整数据的股票，回退到等权重")
                 return self._compute_equal_weights(selected_gvkeys)
-            
-            returns = returns[valid_cols]
-            
-            # 计算协方差矩阵
-            cov_matrix = returns.cov().values
+
+            ret_mat = ret_mat[:, complete_col_mask]
+            valid_cols = pivot_prices.columns[complete_col_mask].tolist()
             n_assets = len(valid_cols)
-            
-            # 优化目标：最小化组合方差
-            def portfolio_variance(weights):
-                return weights.T @ cov_matrix @ weights
-            
-            # 约束：权重和为1
-            constraints = {'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0}
-            
-            # 边界：权重在 [0, 1] 之间（不允许做空）
-            bounds = tuple((0, 1) for _ in range(n_assets))
-            
-            # 初始猜测：等权重
-            initial_weights = np.array([1.0 / n_assets] * n_assets)
-            
-            # 优化求解
-            result = minimize(
-                portfolio_variance,
-                initial_weights,
-                method='SLSQP',
-                bounds=bounds,
-                constraints=constraints,
-                options={'maxiter': 1000}
-            )
-            
-            if not result.success:
-                self.logger.warning(f"最小方差优化失败: {result.message}，回退到等权重")
-                return self._compute_equal_weights(selected_gvkeys)
-            
-            # 构建权重 DataFrame
-            weights_df = pd.DataFrame({
-                'gvkey': valid_cols.tolist(),
-                'weight': result.x
-            })
-            
-            # 对于没有价格数据的股票，分配0权重
-            missing_gvkeys = set(selected_gvkeys) - set(valid_cols)
-            if missing_gvkeys:
-                self.logger.info(f"以下股票无足够价格数据，权重为0: {missing_gvkeys}")
-                missing_df = pd.DataFrame({
-                    'gvkey': list(missing_gvkeys),
-                    'weight': [0.0] * len(missing_gvkeys)
-                })
-                weights_df = pd.concat([weights_df, missing_df], ignore_index=True)
-            
-            # 重新归一化以确保和为1
-            total = weights_df['weight'].sum()
-            if total > 0:
-                weights_df['weight'] = weights_df['weight'] / total
-            
-            self.logger.info(f"最小方差权重计算成功，组合方差: {result.fun:.6f}")
+
+            if n_assets == 1:
+                opt_weights = np.array([1.0], dtype=np.float64)
+                port_var = float(np.var(ret_mat[:, 0], ddof=1))
+            else:
+                cov_matrix = np.cov(ret_mat, rowvar=False, ddof=1)
+                if not np.all(np.isfinite(cov_matrix)):
+                    self.logger.warning("协方差矩阵含非有限值，回退到等权重")
+                    return self._compute_equal_weights(selected_gvkeys)
+                cov_matrix = 0.5 * (cov_matrix + cov_matrix.T)
+
+                # Normalize covariance scale to O(1) for fast, well-conditioned SLSQP convergence
+                cov_scale = 1.0 / max(float(np.trace(cov_matrix)), 1e-12)
+                cov_scaled = cov_matrix * cov_scale
+
+                def portfolio_variance(weights: np.ndarray) -> float:
+                    return float(weights @ cov_scaled @ weights)
+
+                def portfolio_variance_jac(weights: np.ndarray) -> np.ndarray:
+                    return 2.0 * (cov_scaled @ weights)
+
+                ones = np.ones(n_assets, dtype=np.float64)
+                constraints = {
+                    'type': 'eq',
+                    'fun': lambda w: float(np.sum(w) - 1.0),
+                    'jac': lambda w: ones,
+                }
+                bounds = tuple((0.0, 1.0) for _ in range(n_assets))
+                initial_weights = np.full(n_assets, 1.0 / n_assets, dtype=np.float64)
+
+                result = minimize(
+                    portfolio_variance,
+                    initial_weights,
+                    method='SLSQP',
+                    jac=portfolio_variance_jac,
+                    bounds=bounds,
+                    constraints=constraints,
+                    options={'maxiter': 1000, 'ftol': 1e-9},
+                )
+
+                if not result.success or not np.all(np.isfinite(result.x)):
+                    self.logger.warning(f"最小方差优化失败: {result.message}，回退到等权重")
+                    return self._compute_equal_weights(selected_gvkeys)
+
+                opt_weights = np.clip(result.x, 0.0, 1.0)
+                port_var = float(opt_weights @ cov_matrix @ opt_weights)
+
+            # 构建权重 DataFrame（保留原始选中顺序中的缺失股票并分配 0 权重）
+            valid_set = set(valid_cols)
+            missing_gvkeys = [k for k in dict.fromkeys(selected_gvkeys) if k not in valid_set]
+            all_gvkeys = valid_cols + missing_gvkeys
+            all_weights = np.concatenate([opt_weights, np.zeros(len(missing_gvkeys), dtype=np.float64)])
+            total = float(all_weights.sum())
+            if total > 0.0:
+                all_weights = all_weights / total
+
+            weights_df = pd.DataFrame({'gvkey': all_gvkeys, 'weight': all_weights})
+            self.logger.info(f"最小方差权重计算成功，组合方差: {port_var:.6f}")
             return weights_df
             
         except Exception as e:
@@ -500,22 +550,32 @@ class MLStockSelectionStrategy(BaseStrategy):
                 self.logger.warning("min_variance 方法需要价格数据（fundamentals或price_data），回退到等权重")
                 weights_df = self._compute_equal_weights(selected_gvkeys)
         elif method == 'equal':
-            weights_df = self._compute_equal_weights(selected_gvkeys)
+            result = selected_stocks.copy()
+            result['weight'] = 1.0 / len(result)
+            return result
         else:
             self.logger.warning(f"未知的权重分配方法: {method}，使用等权重")
-            weights_df = self._compute_equal_weights(selected_gvkeys)
-        
-        # 合并权重到原始 DataFrame
+            result = selected_stocks.copy()
+            result['weight'] = 1.0 / len(result)
+            return result
+
+        # 合并权重到原始 DataFrame（保持 selected_stocks 行顺序）
         result = selected_stocks.copy()
-        result = result.merge(weights_df[['gvkey', 'weight']], on='gvkey', how='left', suffixes=('_old', ''))
-        
+        result = result.merge(
+            weights_df[['gvkey', 'weight']],
+            on='gvkey',
+            how='left',
+            suffixes=('_old', ''),
+            sort=False,
+        )
+
         # 如果有旧的 weight 列，删除它
         if 'weight_old' in result.columns:
             result = result.drop(columns=['weight_old'])
-        
+
         # 填充缺失权重为0
         result['weight'] = result['weight'].fillna(0.0)
-        
+
         return result
 
 
@@ -630,49 +690,75 @@ class MLStockSelectionStrategy(BaseStrategy):
             meta['confirm_mode'] = 'none'
             return pred_df, meta
 
-        # 规范化日期
-        prices = price_data[[date_col, ticker_col, px_col]].copy()
-        prices[date_col] = pd.to_datetime(prices[date_col])
-        exec_dt = pd.to_datetime(execution_date)
+        # 规范化日期并快速定位执行日与前一交易日（无需先复制全表）
+        dt_col = pd.to_datetime(price_data[date_col], format="mixed", errors="coerce")
+        dt_idx = pd.DatetimeIndex(dt_col)
+        valid_dt = ~dt_idx.isna()
+        if not valid_dt.any():
+            self.logger.info("当日模式：价格日期不足，跳过调整")
+            meta['confirm_mode'] = 'none'
+            return pred_df, meta
+        if dt_idx.tz is not None:
+            dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
+        unit = dt_idx.unit
+        dates_i8 = dt_idx.asi8[valid_dt]
 
-        # 找到执行日（或最近不晚于执行日的交易日）与其前一交易日
-        all_trade_dates = np.array(sorted(prices[date_col].unique()))
-        if len(all_trade_dates) < 2:
+        exec_ts = pd.to_datetime(execution_date, errors="coerce")
+        if pd.isna(exec_ts):
+            self.logger.info("当日模式：execution_date 无效，跳过调整")
+            meta['confirm_mode'] = 'none'
+            return pred_df, meta
+        if exec_ts.tzinfo is not None:
+            exec_ts = exec_ts.tz_convert("UTC").tz_localize(None)
+        exec_i8 = int(np.datetime64(exec_ts.to_datetime64(), unit).astype(np.int64))
+
+        all_trade_i8 = np.unique(dates_i8)
+        if len(all_trade_i8) < 2:
             self.logger.info("当日模式：价格日期不足，跳过调整")
             meta['confirm_mode'] = 'none'
             return pred_df, meta
 
-        # 最近不晚于执行日的交易日索引
-        idx = np.searchsorted(all_trade_dates, exec_dt, side='right') - 1
+        idx = int(np.searchsorted(all_trade_i8, exec_i8, side='right')) - 1
         if idx < 0:
-            # 全部价格都晚于执行日
             self.logger.info("当日模式：执行日前无历史价格，跳过调整")
             meta['confirm_mode'] = 'none'
             return pred_df, meta
-        exec_trade_dt = all_trade_dates[idx]
-        prev_idx = max(idx - 1, -1)
+        exec_trade_dt = pd.Timestamp(all_trade_i8[idx].view(f"datetime64[{unit}]"))
+        prev_idx = idx - 1
         if prev_idx < 0:
             self.logger.info("当日模式：无上一个交易日，跳过调整")
             meta['confirm_mode'] = 'none'
             return pred_df, meta
-        prev_trade_dt = all_trade_dates[prev_idx]
+        prev_trade_dt = pd.Timestamp(all_trade_i8[prev_idx].view(f"datetime64[{unit}]"))
 
-        # 仅取目标两日与候选股票
-        gvkeys = pred_df['gvkey'].astype(str).unique().tolist()
-        sub = prices[prices[ticker_col].astype(str).isin(gvkeys)]
-        sub = sub[sub[date_col].isin([prev_trade_dt, exec_trade_dt])]
-
-        if sub.empty:
+        # 先按目标两日过滤，再按候选股票过滤（避免扫描全历史）
+        two_day_mask = valid_dt & ((dt_idx == prev_trade_dt) | (dt_idx == exec_trade_dt))
+        if not two_day_mask.any():
             self.logger.info("当日模式：目标股票在两日内无价格，跳过调整")
             meta['confirm_mode'] = 'none'
             return pred_df, meta
 
+        gvkeys = set(pred_df['gvkey'].astype(str).unique().tolist())
+        tic_slice = price_data[ticker_col].iloc[two_day_mask].astype(str)
+        keep_in_two = tic_slice.isin(gvkeys).to_numpy()
+        if not keep_in_two.any():
+            self.logger.info("当日模式：目标股票在两日内无价格，跳过调整")
+            meta['confirm_mode'] = 'none'
+            return pred_df, meta
+
+        sub_positions = np.flatnonzero(two_day_mask)[keep_in_two]
+        sub = pd.DataFrame(
+            {
+                date_col: dt_idx[sub_positions],
+                ticker_col: price_data[ticker_col].iloc[sub_positions].to_numpy(),
+                px_col: pd.to_numeric(price_data[px_col].iloc[sub_positions], errors="coerce").to_numpy(dtype=np.float64, copy=False),
+            }
+        )
+
         # 透视两日价格，计算当日相对前一交易日收益
         pivot = sub.pivot_table(index=date_col, columns=ticker_col, values=px_col, aggfunc='last')
-        # 确保两行齐备
-        missing_rows = [d for d in [prev_trade_dt, exec_trade_dt] if d not in pivot.index]
+        missing_rows = [d for d in (prev_trade_dt, exec_trade_dt) if d not in pivot.index]
         if missing_rows:
-            # 缺任一日则无法计算 gap，跳过
             self.logger.info(f"当日模式：缺少价格日期 {missing_rows}，跳过调整")
             meta['confirm_mode'] = 'none'
             return pred_df, meta
@@ -680,7 +766,12 @@ class MLStockSelectionStrategy(BaseStrategy):
         try:
             prev_prices = pivot.loc[prev_trade_dt]
             exec_prices = pivot.loc[exec_trade_dt]
-            realized = (exec_prices / prev_prices - 1.0).replace([np.inf, -np.inf], np.nan)
+            realized = np.where(
+                np.isfinite(prev_prices) & np.isfinite(exec_prices) & (prev_prices > 0.0),
+                (exec_prices - prev_prices) / np.where(prev_prices > 0.0, prev_prices, 1.0),
+                np.nan,
+            )
+            realized = pd.Series(realized, index=pivot.columns)
         except Exception as e:
             self.logger.info(f"当日模式：计算当日收益失败，跳过调整: {e}")
             meta['confirm_mode'] = 'none'
@@ -715,127 +806,160 @@ class MLStockSelectionStrategy(BaseStrategy):
 
         return out, meta
 
+    def _extract_supervised_arrays(
+        self,
+        fundamentals: pd.DataFrame,
+        dates_already_parsed: bool = False,
+    ) -> Tuple[np.ndarray, List[str], np.ndarray, np.ndarray, pd.DatetimeIndex, np.ndarray]:
+        """Vectorized NumPy feature extraction returning (X_arr, cols, valid_mask, y_arr, dates_idx, raw_dates_i8)."""
+        if 'y_return' not in fundamentals.columns:
+            raise ValueError("'y_return' 缺失，请使用 data_fetcher 获取的真实基本面数据")
+
+        exclude_cols = {
+            'gvkey', 'tic', 'gsector', 'datadate', 'y_return',
+            'prccd', 'ajexdi', 'adj_close', 'adj_close_q',
+        }
+        numeric_cols: List[str] = []
+        for col, dtype in zip(fundamentals.columns, fundamentals.dtypes):
+            if col in exclude_cols:
+                continue
+            if pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype):
+                numeric_cols.append(col)
+
+        if not numeric_cols:
+            raise ValueError("未找到可用的数值型特征列")
+
+        arr = fundamentals[numeric_cols].to_numpy(dtype=np.float64, copy=True)
+        arr[~np.isfinite(arr)] = np.nan
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            col_max = np.nanmax(arr, axis=0)
+            col_min = np.nanmin(arr, axis=0)
+        non_const = np.isfinite(col_max) & np.isfinite(col_min) & (col_max > col_min)
+        if not non_const.any():
+            raise ValueError("未找到可用的非常数数值型特征列")
+
+        arr = arr[:, non_const]
+        kept_cols = [c for c, keep in zip(numeric_cols, non_const) if keep]
+
+        y_arr = pd.to_numeric(fundamentals['y_return'], errors='coerce').to_numpy(dtype=np.float64, copy=True)
+        y_arr[~np.isfinite(y_arr)] = np.nan
+
+        if dates_already_parsed and isinstance(fundamentals['datadate'].dtype, pd.DatetimeTZDtype) or (
+            dates_already_parsed and pd.api.types.is_datetime64_any_dtype(fundamentals['datadate'].dtype)
+        ):
+            dt_idx = pd.DatetimeIndex(fundamentals['datadate'])
+        else:
+            dt_idx = pd.DatetimeIndex(pd.to_datetime(fundamentals['datadate'], format="mixed", errors="coerce"))
+        if dt_idx.tz is not None:
+            dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
+
+        valid_dt_mask = ~dt_idx.isna().to_numpy() if hasattr(dt_idx.isna(), "to_numpy") else ~np.asarray(dt_idx.isna())
+        valid_mask = valid_dt_mask & ~np.isnan(arr).any(axis=1)
+        return arr, kept_cols, valid_mask, y_arr, dt_idx, dt_idx.asi8
+
     def _prepare_supervised_dataset(self, fundamentals: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series, pd.Series]:
         """Prepare X, y, and date index using real fundamentals with forward returns.
 
         Expects 'y_return' column already computed by data_fetcher.
         Returns X, y, and a pd.Series of dates aligned with X/y (datetime64).
         """
-        if 'y_return' not in fundamentals.columns:
-            raise ValueError("'y_return' 缺失，请使用 data_fetcher 获取的真实基本面数据")
+        arr, kept_cols, _, y_arr, dt_idx, _ = self._extract_supervised_arrays(fundamentals)
+        X_work = arr.copy()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            medians = np.nanmedian(X_work, axis=0) if len(X_work) > 0 else np.array([])
+        if len(X_work) > 0:
+            nan_r, nan_c = np.where(np.isnan(X_work))
+            if len(nan_r) > 0:
+                X_work[nan_r, nan_c] = medians[nan_c]
 
-        # Select numeric feature columns (exclude ids and label/date)
-        exclude_cols = {'gvkey', 'tic', 'gsector', 'datadate', 'y_return', 'prccd', 'ajexdi', 'adj_close', 'adj_close_q'}
-        numeric_cols: List[str] = []
-        for col in fundamentals.columns:
-            if col in exclude_cols:
-                continue
-            if pd.api.types.is_numeric_dtype(fundamentals[col]):
-                numeric_cols.append(col)
+        valid_dt = ~dt_idx.isna().to_numpy() if hasattr(dt_idx.isna(), "to_numpy") else ~np.asarray(dt_idx.isna())
+        valid_mask = valid_dt & ~np.isnan(X_work).any(axis=1)
 
-        if not numeric_cols:
-            raise ValueError("未找到可用的数值型特征列")
-
-        df = fundamentals.copy()
-        # Ensure datetime
-        df['datadate'] = pd.to_datetime(df['datadate'])
-
-        # Handle missing
-        X = df[numeric_cols].replace([np.inf, -np.inf], np.nan)
-        X = X.fillna(X.median())
-        # Drop constant columns
-        X = X.loc[:, X.nunique() > 1]
-
-        y = df['y_return'].astype(float)
-        dates = df['datadate']
-
-        # Align by dropping rows with NaN in X only (ignore y_return nan check)
-        valid_mask = ~X.isna().any(axis=1)
-
-        X = X.loc[valid_mask]
-        y = y.loc[valid_mask]
-        dates = dates.loc[valid_mask]
-
+        kept_idx = fundamentals.index[valid_mask]
+        X = pd.DataFrame(X_work[valid_mask], index=kept_idx, columns=kept_cols)
+        y = pd.Series(y_arr[valid_mask], index=kept_idx, name='y_return')
+        dates = pd.Series(dt_idx[valid_mask], index=kept_idx, name='datadate')
         return X, y, dates
 
-    def _rolling_train_single_date(self,
-                                   fundamentals: pd.DataFrame,
-                                   test_quarters: int = 4) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-        """单次切分（不滚动）在指定 trade_date 进行训练/验证/预测。
+    def _rolling_train_single_date(
+        self,
+        fundamentals: pd.DataFrame,
+        test_quarters: int = 4,
+        _preextracted: Optional[Tuple[np.ndarray, List[str], np.ndarray, np.ndarray, pd.DatetimeIndex, np.ndarray]] = None,
+    ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+        """单次切分（不滚动）在指定 trade_date 进行训练/验证/预测。"""
+        arr_all, all_cols, valid_mask, y_all, dt_idx, dates_i8_all = (
+            _preextracted
+            if _preextracted is not None
+            else self._extract_supervised_arrays(fundamentals)
+        )
 
-        约定：
-        - trade_date 默认为 fundamentals 中最后一个季度日期；
-        - 训练集：从最早季度起，到 trade_date 往前 test_quarters 的季度（不含该边界）；
-        - 验证集：从 trade_date 往前 test_quarters 个季度至 trade_date 之前的所有季度；
-        - 预测：trade_date 当季。
+        # Drop 'Unnamed:' columns consistently with previous behavior
+        keep_col_idx = [i for i, c in enumerate(all_cols) if not c.startswith('Unnamed:')]
+        if not keep_col_idx:
+            raise ValueError("未找到可用的特征列")
+        arr_clean = arr_all[valid_mask][:, keep_col_idx]
+        y_clean = y_all[valid_mask]
+        dates_i8 = dates_i8_all[valid_mask]
+        gvkeys_all = fundamentals['gvkey'].to_numpy()
+        gvkeys_clean = gvkeys_all[valid_mask]
 
-        返回 (pred_df, metadata)，其中 pred_df 至少包含 ['gvkey', 'predicted_return']。
-        """
-        X, y, dates = self._prepare_supervised_dataset(fundamentals)
-
-        # Add helper index
-        df_xy = pd.DataFrame({'datadate': dates.values})
-        df_xy = df_xy.join(X.reset_index(drop=True))
-        df_xy['y_return'] = y.values
-        df_xy['row_idx'] = np.arange(len(df_xy))
-
-        # Unique quarterly dates (sorted)
-        unique_dates = sorted(pd.to_datetime(fundamentals['datadate'].dropna().unique()))
-        if len(unique_dates) == 0:
+        unique_i8 = np.unique(dates_i8)
+        if len(unique_i8) == 0:
             raise ValueError("无可用季度日期")
 
-        # 使用传入数据中的最后一个日期作为 trade_date
-        trade_date = unique_dates[-1]
-
-        i = unique_dates.index(trade_date)
-        # 需要至少 test_quarters 个验证窗口，且训练窗口至少包含一个季度
+        unit = dt_idx.unit
+        trade_date = pd.Timestamp(unique_i8[-1].view(f"datetime64[{unit}]"))
+        i = len(unique_i8) - 1
         if i - test_quarters < 1:
             raise ValueError("历史季度不足：需要至少 1 个训练季度与 test_quarters 个验证季度")
 
-        # 固定窗口：全历史训练 + 最近 test_quarters 验证 + 当前季度预测
-        train_start = unique_dates[0]
-        train_end_exclusive = unique_dates[i - test_quarters]
-        test_start = unique_dates[i - test_quarters]
-        test_end_exclusive = unique_dates[i]
+        train_start_i8 = unique_i8[0]
+        train_end_excl_i8 = unique_i8[i - test_quarters]
+        test_start_i8 = unique_i8[i - test_quarters]
+        test_end_excl_i8 = unique_i8[i]
+        trade_i8 = unique_i8[i]
 
-        # Build boolean masks on df_xy by date
-        masks_date = pd.to_datetime(df_xy['datadate'])
-        train_mask = (masks_date >= train_start) & (masks_date < train_end_exclusive)
-        test_mask = (masks_date >= test_start) & (masks_date < test_end_exclusive)
-        trade_mask = (masks_date == trade_date)
+        y_valid = ~np.isnan(y_clean)
+        train_mask = (dates_i8 >= train_start_i8) & (dates_i8 < train_end_excl_i8) & y_valid
+        test_mask = (dates_i8 >= test_start_i8) & (dates_i8 < test_end_excl_i8) & y_valid
+        trade_mask = dates_i8 == trade_i8
 
-        # y_return may be missing for some rows (especially near the latest quarter).
-        # Keep trade rows for inference, but restrict supervised train/test rows.
-        y_valid_mask = df_xy['y_return'].notna()
-        train_mask = train_mask & y_valid_mask
-        test_mask = test_mask & y_valid_mask
-
-        # 去掉"Unnamed: 0"这类列
-        feature_cols = [col for col in X.columns if not col.startswith('Unnamed:')]
-        X_train = df_xy.loc[train_mask, feature_cols]
-        y_train = df_xy.loc[train_mask, 'y_return']
-
-        X_test = df_xy.loc[test_mask, feature_cols]
-        y_test = df_xy.loc[test_mask, 'y_return']
-
-        X_trade = df_xy.loc[trade_mask, feature_cols]
-        # Align gvkey with the same valid rows used for X/y to avoid mismatch
-        gvkey_series_all = fundamentals.loc[X.index, 'gvkey'].reset_index(drop=True)
-        gvkey_trade = gvkey_series_all.loc[trade_mask].reset_index(drop=True)
-
-        if len(X_train) < 10 or len(X_trade) == 0:
+        n_train = int(np.count_nonzero(train_mask))
+        n_trade = int(np.count_nonzero(trade_mask))
+        if n_train < 10 or n_trade == 0:
             raise ValueError("训练或交易样本不足")
 
-        # Fit multiple candidates and choose best by validation MSE
+        X_train = arr_clean[train_mask]
+        y_train = y_clean[train_mask]
+        X_test = arr_clean[test_mask]
+        y_test = y_clean[test_mask]
+        X_trade = arr_clean[trade_mask]
+        gvkey_trade = gvkeys_clean[trade_mask]
+
+        # Fit imputation medians and StandardScaler strictly on X_train (prevents val/trade leakage)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            train_medians = np.nanmedian(X_train, axis=0)
+        train_medians = np.where(np.isfinite(train_medians), train_medians, 0.0)
+        if np.isnan(X_train).any():
+            X_train = np.where(np.isnan(X_train), train_medians, X_train)
+        if len(X_test) > 0 and np.isnan(X_test).any():
+            X_test = np.where(np.isnan(X_test), train_medians, X_test)
+        if np.isnan(X_trade).any():
+            X_trade = np.where(np.isnan(X_trade), train_medians, X_trade)
+
         candidates = self._build_candidate_models()
         metrics: Dict[str, float] = {}
         preds_trade: Dict[str, np.ndarray] = {}
 
-        # Fit a per-date scaler
         scaler = StandardScaler()
-        X_train_scaled = np.asarray(scaler.fit_transform(X_train), dtype=float)
-        X_test_scaled = np.asarray(scaler.transform(X_test), dtype=float) if len(X_test) > 0 else None
-        X_trade_scaled = np.asarray(scaler.transform(X_trade), dtype=float)
+        X_train_scaled = np.asarray(scaler.fit_transform(X_train), dtype=np.float64)
+        X_test_scaled = np.asarray(scaler.transform(X_test), dtype=np.float64) if len(X_test) > 0 else None
+        X_trade_scaled = np.asarray(scaler.transform(X_trade), dtype=np.float64)
 
         best_name = None
         best_mse = np.inf
@@ -852,11 +976,10 @@ class MLStockSelectionStrategy(BaseStrategy):
                     model.fit(X_train_scaled, y_train)
                     if X_test_scaled is not None and len(y_test) > 0:
                         y_hat = model.predict(X_test_scaled)
-                        mse = mean_squared_error(y_test, y_hat)
+                        mse = float(mean_squared_error(y_test, y_hat))
                     else:
-                        # If no test window, evaluate on train (discouraged but fallback)
                         y_hat = model.predict(X_train_scaled)
-                        mse = mean_squared_error(y_train, y_hat)
+                        mse = float(mean_squared_error(y_train, y_hat))
                     metrics[name] = mse
 
                     trade_pred = model.predict(X_trade_scaled)
@@ -875,8 +998,8 @@ class MLStockSelectionStrategy(BaseStrategy):
 
         predicted_return = preds_trade[best_name]
         pred_df = pd.DataFrame({
-            'gvkey': gvkey_trade.values,
-            'predicted_return': predicted_return
+            'gvkey': gvkey_trade,
+            'predicted_return': predicted_return,
         })
 
         meta = {
@@ -889,53 +1012,69 @@ class MLStockSelectionStrategy(BaseStrategy):
 
         return pred_df, meta
 
-    def _rolling_train_all_date(self,
-                                         fundamentals: pd.DataFrame,
-                                         train_quarters: int = 16,
-                                         test_quarters: int = 4) -> pd.DataFrame:
-        """按季度滚动：对每个 trade_date，调用 `_rolling_train_single_date`。
-
-        窗口定义：对第 i 个季度（trade date）进行预测时，
-        - 训练集：在窗口 [i-(train_quarters+test_quarters), i-test_quarters) 内的所有季度；
-        - 验证集：窗口 [i-test_quarters, i) 的最近 `test_quarters` 个季度；
-        - 预测：第 i 个季度。
-
-        Args:
-            fundamentals: 含有真实基本面与标签 `y_return` 的数据框
-            train_quarters: 训练窗口跨度（季度数）
-            test_quarters: 验证窗口跨度（季度数）
-
-        Returns:
-            拼接后的全部预测结果 DataFrame，至少包含列 ['date', 'gvkey', 'predicted_return']
-        """
-        df = fundamentals.copy()
-        if 'datadate' not in df.columns:
+    def _rolling_train_all_date(
+        self,
+        fundamentals: pd.DataFrame,
+        train_quarters: int = 16,
+        test_quarters: int = 4,
+    ) -> pd.DataFrame:
+        """按季度滚动：对每个 trade_date，调用 `_rolling_train_single_date`。"""
+        if 'datadate' not in fundamentals.columns:
             raise ValueError("fundamentals 缺少 datadate 列")
-        if 'y_return' not in df.columns:
+        if 'y_return' not in fundamentals.columns:
             raise ValueError("fundamentals 缺少 y_return 列，请先构造标签")
 
-        df['datadate'] = pd.to_datetime(df['datadate'])
-        unique_dates = sorted(pd.to_datetime(df['datadate'].dropna().unique()))
-        if len(unique_dates) == 0:
+        dt_idx = pd.DatetimeIndex(pd.to_datetime(fundamentals['datadate'], format="mixed", errors="coerce"))
+        if dt_idx.tz is not None:
+            dt_idx = dt_idx.tz_convert("UTC").tz_localize(None)
+        valid_dt = ~dt_idx.isna().to_numpy() if hasattr(dt_idx.isna(), "to_numpy") else ~np.asarray(dt_idx.isna())
+        if not valid_dt.any():
             raise ValueError("无可用季度日期")
 
-        # 需要：每个 trade_date 至少留出 train_quarters + test_quarters 个季度作为历史
+        unit = dt_idx.unit
+        # Sort chronologically once so every rolling window slice is O(log N) searchsorted + zero-scan iloc
+        order = np.argsort(dt_idx.asi8, kind="mergesort")
+        df = fundamentals.iloc[order].copy()
+        df['datadate'] = dt_idx[order]
+        dates_i8 = dt_idx.asi8[order]
+
+        unique_i8 = np.unique(dates_i8)
+        if len(unique_i8) == 0:
+            raise ValueError("无可用季度日期")
+        unique_dates = [pd.Timestamp(v.view(f"datetime64[{unit}]")) for v in unique_i8]
+
         start_i = max(train_quarters + test_quarters, 1)
-        if start_i >= len(unique_dates):
+        if start_i >= len(unique_i8):
             raise ValueError("历史季度不足以进行滚动训练，请增大数据量或减小 test_quarters")
 
-        all_preds: List[pd.DataFrame] = []
-        all_metas: List[Dict[str, Any]] = []
+        # Pre-extract feature matrix & masks ONCE across the full sorted fundamentals table
+        preextracted_full = self._extract_supervised_arrays(df, dates_already_parsed=True)
 
-        for i in range(start_i, len(unique_dates)):
+        all_preds: List[pd.DataFrame] = []
+
+        for i in range(start_i, len(unique_i8)):
             trade_date = unique_dates[i]
             try:
-                # 构造窗口子集数据 [i-(train_quarters+test_quarters), i]
-                window_start = unique_dates[i - (train_quarters + test_quarters)]
-                sub_df = df[(df['datadate'] >= window_start) & (df['datadate'] <= trade_date)].copy()
+                window_start_i8 = unique_i8[i - (train_quarters + test_quarters)]
+                trade_i8 = unique_i8[i]
+                lo = int(np.searchsorted(dates_i8, window_start_i8, side="left"))
+                hi = int(np.searchsorted(dates_i8, trade_i8, side="right"))
+                sub_df = df.iloc[lo:hi]
+
+                # Slice pre-extracted arrays in O(1) without recomputing feature extraction
+                arr_all, all_cols, valid_mask_full, y_all, _, _ = preextracted_full
+                pre_sub = (
+                    arr_all[lo:hi],
+                    all_cols,
+                    valid_mask_full[lo:hi],
+                    y_all[lo:hi],
+                    dt_idx[lo:hi],
+                    dates_i8[lo:hi],
+                )
                 pred_df, meta = self._rolling_train_single_date(
                     fundamentals=sub_df,
                     test_quarters=test_quarters,
+                    _preextracted=pre_sub,
                 )
             except Exception as e:
                 logger.warning(f"trade_date={trade_date.date()} 滚动训练失败: {e}")
@@ -945,25 +1084,20 @@ class MLStockSelectionStrategy(BaseStrategy):
                 continue
 
             pred_df = pred_df.copy()
-            pred_df['date'] = pd.to_datetime(trade_date)
-            # 可选添加评估信息，便于后续分析
+            pred_df['date'] = trade_date
             pred_df['model_name'] = meta.get('model_name')
             pred_df['model_mse'] = meta.get('model_mse')
 
-            # 统一列顺序
             cols = ['date', 'gvkey', 'predicted_return', 'model_name', 'model_mse']
             pred_df = pred_df[[c for c in cols if c in pred_df.columns]]
 
             all_preds.append(pred_df)
-            all_metas.append(meta)
 
         if not all_preds:
             logger.warning("无任何 trade date 生成有效预测结果")
             return pd.DataFrame(columns=['date', 'gvkey', 'predicted_return'])
 
-        result_df = pd.concat(all_preds, ignore_index=True)
-
-        return result_df
+        return pd.concat(all_preds, ignore_index=True)
 
     def generate_weights(self, data: Dict[str, pd.DataFrame],
                         **kwargs) -> StrategyResult:
@@ -1042,7 +1176,35 @@ class MLStockSelectionStrategy(BaseStrategy):
         weight_method = str(kwargs.get('weight_method', 'equal')).lower()
 
         if prediction_mode == 'rolling':
-            # 对每个 trade date 独立选股与组内归一化，输出所有日期
+            # Pre-parse datadate/prices once when min_variance is used in rolling mode
+            # and strictly slice <= dt on each rebalance date to prevent lookahead bias.
+            fund_dt_idx = None
+            fund_sorted = None
+            fund_dates_i8 = None
+            price_dt_idx = None
+            price_date_col = None
+            price_sorted = None
+            price_dates_i8 = None
+            if weight_method == 'min_variance':
+                if fundamentals is not None and 'adj_close_q' in fundamentals.columns and 'datadate' in fundamentals.columns:
+                    fund_dt_idx = pd.DatetimeIndex(pd.to_datetime(fundamentals['datadate'], format='mixed', errors='coerce'))
+                    if fund_dt_idx.tz is not None:
+                        fund_dt_idx = fund_dt_idx.tz_convert('UTC').tz_localize(None)
+                    f_ord = np.argsort(fund_dt_idx.asi8, kind='mergesort')
+                    fund_sorted = fundamentals.iloc[f_ord]
+                    fund_dt_idx = fund_dt_idx[f_ord]
+                    fund_dates_i8 = fund_dt_idx.asi8
+                if price_data is not None and len(price_data) > 0:
+                    price_date_col = 'date' if 'date' in price_data.columns else ('datadate' if 'datadate' in price_data.columns else None)
+                    if price_date_col is not None:
+                        price_dt_idx = pd.DatetimeIndex(pd.to_datetime(price_data[price_date_col], format='mixed', errors='coerce'))
+                        if price_dt_idx.tz is not None:
+                            price_dt_idx = price_dt_idx.tz_convert('UTC').tz_localize(None)
+                        p_ord = np.argsort(price_dt_idx.asi8, kind='mergesort')
+                        price_sorted = price_data.iloc[p_ord]
+                        price_dt_idx = price_dt_idx[p_ord]
+                        price_dates_i8 = price_dt_idx.asi8
+
             grouped = preds_all.groupby('date')
             weights_list: List[pd.DataFrame] = []
             per_date_thresholds: Dict[pd.Timestamp, float] = {}
@@ -1056,17 +1218,31 @@ class MLStockSelectionStrategy(BaseStrategy):
                 sel = g[(g['predicted_return'] >= thr) & (g['predicted_return'] > 0)][['gvkey', 'predicted_return']].copy()
                 if len(sel) == 0:
                     continue
-                
-                # 使用新的权重分配函数（优先使用基本面数据中的价格）
+
+                # Point-in-time slice for min_variance (eliminates lookahead bias)
+                fund_pit = fundamentals
+                price_pit = price_data
+                if weight_method == 'min_variance':
+                    dt_ts = pd.Timestamp(dt)
+                    if dt_ts.tzinfo is not None:
+                        dt_ts = dt_ts.tz_convert('UTC').tz_localize(None)
+                    if fund_sorted is not None and fund_dates_i8 is not None:
+                        dt_i8 = int(np.datetime64(dt_ts.to_datetime64(), fund_dt_idx.unit).astype(np.int64))
+                        f_hi = int(np.searchsorted(fund_dates_i8, dt_i8, side='right'))
+                        fund_pit = fund_sorted.iloc[:f_hi]
+                    if price_sorted is not None and price_dates_i8 is not None:
+                        dt_i8 = int(np.datetime64(dt_ts.to_datetime64(), price_dt_idx.unit).astype(np.int64))
+                        p_hi = int(np.searchsorted(price_dates_i8, dt_i8, side='right'))
+                        price_pit = price_sorted.iloc[:p_hi]
+
                 sel = self.allocate_weights(
                     selected_stocks=sel,
                     method=weight_method,
-                    fundamentals=fundamentals,
-                    price_data=price_data,
+                    fundamentals=fund_pit,
+                    price_data=price_pit,
                     **kwargs
                 )
                 sel['date'] = dt
-                # 组内应用风控并归一
                 sel = self.apply_risk_limits(sel[['gvkey', 'weight', 'predicted_return', 'date']])
                 weights_list.append(sel)
 
@@ -1169,30 +1345,42 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
         sector_col = 'sector' if 'sector' in fundamentals.columns else ('gsector' if 'gsector' in fundamentals.columns else None)
         if sector_col is None:
             self.logger.warning("No sector/gsector column found. Fallback to base ML selection")
-            return super().generate_weights(data, target_date, **kwargs)
+            if target_date is not None:
+                kwargs.setdefault('target_date', target_date)
+            return super().generate_weights(data, **kwargs)
 
-        # Target date: 如果传入 target_date，则各行业子集仅保留该日期及之前
+        # Parse datadate BEFORE target_date filtering (fixes TypeError on string datadate)
+        if 'datadate' in fundamentals.columns:
+            fundamentals = fundamentals.copy()
+            fundamentals['datadate'] = pd.to_datetime(fundamentals['datadate'], format='mixed', errors='coerce')
+
         if target_date is not None:
-            td = pd.to_datetime(target_date)
+            td = pd.to_datetime(target_date, format='mixed')
             fundamentals = fundamentals[fundamentals['datadate'] <= td].copy()
 
-        # 模式和窗口
         prediction_mode = str(kwargs.get('prediction_mode', 'single')).lower()
         test_quarters = int(kwargs.get('test_quarters', 4))
         train_quarters = int(kwargs.get('train_quarters', 16))
         top_quantile = float(kwargs.get('top_quantile', 0.75))
         weight_method = str(kwargs.get('weight_method', 'equal')).lower()
-        price_data = data.get('prices', None)  # 获取日度价格数据（用于 min_variance与当日模式）
+        price_data = data.get('prices', None)
 
         selected_all = []
         per_sector_meta: Dict[str, Any] = {}
+        last_trade_date: Any = None
 
-        sectors = [s for s in fundamentals[sector_col].dropna().unique().tolist()]
-        for s in sectors:
-            sector_df = fundamentals[fundamentals[sector_col] == s].copy()
+        # Single groupby pass instead of scanning full DataFrame per sector
+        sector_groups = {
+            s: grp
+            for s, grp in fundamentals.groupby(sector_col, sort=False)
+            if pd.notna(s)
+        }
+
+        for s, sector_df in sector_groups.items():
             if len(sector_df) < 20:
                 self.logger.warning(f"Sector {s}: insufficient samples, skip")
                 continue
+            meta: Dict[str, Any] = {}
             try:
                 if prediction_mode == 'rolling':
                     preds_all = self._rolling_train_all_date(
@@ -1202,7 +1390,6 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
                     )
                     if preds_all is None or len(preds_all) == 0:
                         continue
-                    # 在行业维度下保留所有日期，稍后统一到跨行业合并逻辑
                     pred_df = preds_all[['date', 'gvkey', 'predicted_return']].copy()
                     pred_df['sector'] = s
                     meta = {
@@ -1215,7 +1402,6 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
                         test_quarters=test_quarters,
                     )
                     meta['mode'] = 'single'
-                    # 当日模式（行业单次）：在阈值筛选之前调整 predicted_return
                     confirm_mode = str(kwargs.get('confirm_mode', 'none')).lower()
                     execution_date = kwargs.get('execution_date', None)
                     if confirm_mode in ('today', 'same_day'):
@@ -1225,7 +1411,6 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
                                 price_data=price_data,
                                 execution_date=execution_date,
                             )
-                            # 记录至 meta（注意：此 meta 为行业内局部，可用于汇总）
                             meta.update(confirm_meta)
                         except Exception as e:
                             self.logger.warning(f"当日模式（行业）调整失败，使用原始预测: {e}")
@@ -1237,17 +1422,17 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
                 continue
 
             if prediction_mode == 'rolling':
-                # 逐日按行业选股
                 grouped_sec = pred_df.groupby('date')
                 for dt, g in grouped_sec:
                     thr = g['predicted_return'].quantile(top_quantile)
+                    if pd.isna(thr):
+                        continue
                     sel = g[g['predicted_return'] >= thr].copy()
                     if len(sel) == 0:
                         continue
                     sel['sector'] = s
                     sel['date'] = dt
                     selected_all.append(sel)
-                # 记录行业层面候选与平均阈值等信息（可选）
                 per_sector_meta[s] = {
                     'n_candidates_total': int(len(pred_df)),
                     'top_quantile': top_quantile,
@@ -1255,9 +1440,15 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
             else:
                 pred_df['sector'] = s
                 thr = pred_df['predicted_return'].quantile(top_quantile)
+                if pd.isna(thr):
+                    continue
                 selected = pred_df[pred_df['predicted_return'] >= thr].copy()
                 if len(selected) == 0:
                     continue
+                if 'date' in pred_df.columns and len(pred_df) > 0:
+                    last_trade_date = pred_df['date'].iloc[0]
+                elif meta.get('trade_date') is not None:
+                    last_trade_date = meta.get('trade_date')
                 selected_all.append(selected)
                 per_sector_meta[s] = {
                     'model_name': meta.get('model_name'),
@@ -1278,19 +1469,60 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
         merged = pd.concat(selected_all, ignore_index=True)
 
         if prediction_mode == 'rolling':
-            # 按日合并跨行业的选股，组内等权并风控归一
+            # Point-in-time pre-sorting for rolling min_variance (prevents lookahead bias)
+            fund_dt_idx = None
+            fund_sorted = None
+            fund_dates_i8 = None
+            price_dt_idx = None
+            price_date_col = None
+            price_sorted = None
+            price_dates_i8 = None
+            if weight_method == 'min_variance':
+                if fundamentals is not None and 'adj_close_q' in fundamentals.columns and 'datadate' in fundamentals.columns:
+                    fund_dt_idx = pd.DatetimeIndex(fundamentals['datadate'])
+                    if fund_dt_idx.tz is not None:
+                        fund_dt_idx = fund_dt_idx.tz_convert('UTC').tz_localize(None)
+                    f_ord = np.argsort(fund_dt_idx.asi8, kind='mergesort')
+                    fund_sorted = fundamentals.iloc[f_ord]
+                    fund_dt_idx = fund_dt_idx[f_ord]
+                    fund_dates_i8 = fund_dt_idx.asi8
+                if price_data is not None and len(price_data) > 0:
+                    price_date_col = 'date' if 'date' in price_data.columns else ('datadate' if 'datadate' in price_data.columns else None)
+                    if price_date_col is not None:
+                        price_dt_idx = pd.DatetimeIndex(pd.to_datetime(price_data[price_date_col], format='mixed', errors='coerce'))
+                        if price_dt_idx.tz is not None:
+                            price_dt_idx = price_dt_idx.tz_convert('UTC').tz_localize(None)
+                        p_ord = np.argsort(price_dt_idx.asi8, kind='mergesort')
+                        price_sorted = price_data.iloc[p_ord]
+                        price_dt_idx = price_dt_idx[p_ord]
+                        price_dates_i8 = price_dt_idx.asi8
+
             weights_list = []
             for dt, g in merged.groupby('date'):
                 if g.empty:
                     continue
                 g = g[['gvkey', 'predicted_return', 'sector']].copy()
-                
-                # 使用新的权重分配函数（优先使用基本面数据中的价格）
+
+                fund_pit = fundamentals
+                price_pit = price_data
+                if weight_method == 'min_variance':
+                    dt_ts = pd.Timestamp(dt)
+                    if dt_ts.tzinfo is not None:
+                        dt_ts = dt_ts.tz_convert('UTC').tz_localize(None)
+                    if fund_sorted is not None and fund_dates_i8 is not None:
+                        dt_i8 = int(np.datetime64(dt_ts.to_datetime64(), fund_dt_idx.unit).astype(np.int64))
+                        f_hi = int(np.searchsorted(fund_dates_i8, dt_i8, side='right'))
+                        fund_pit = fund_sorted.iloc[:f_hi]
+                    if price_sorted is not None and price_dates_i8 is not None:
+                        dt_i8 = int(np.datetime64(dt_ts.to_datetime64(), price_dt_idx.unit).astype(np.int64))
+                        p_hi = int(np.searchsorted(price_dates_i8, dt_i8, side='right'))
+                        price_pit = price_sorted.iloc[:p_hi]
+
                 g = self.allocate_weights(
                     selected_stocks=g,
                     method=weight_method,
-                    fundamentals=fundamentals,
-                    price_data=price_data,
+                    fundamentals=fund_pit,
+                    price_data=price_pit,
                     **kwargs
                 )
                 g['date'] = dt
@@ -1318,10 +1550,8 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
             self.logger.info(f"Generated sector-merged rolling weights: {len(weights_df)} rows across {result.metadata['n_trade_dates']} dates")
             return result
         else:
-            # 单一日期：全局等权并风控归一（保持原逻辑）
             weights_df = merged[['gvkey', 'predicted_return', 'sector']].copy()
-            
-            # 使用新的权重分配函数（优先使用基本面数据中的价格）
+
             weights_df = self.allocate_weights(
                 selected_stocks=weights_df,
                 method=weight_method,
@@ -1329,7 +1559,7 @@ class SectorNeutralMLStrategy(MLStockSelectionStrategy):
                 price_data=price_data,
                 **kwargs
             )
-            weights_df['date'] = pred_df['date'].iloc[0] if 'date' in pred_df.columns and len(pred_df) > 0 else meta.get('trade_date')
+            weights_df['date'] = last_trade_date
             weights_df = weights_df[['gvkey', 'weight', 'predicted_return', 'sector', 'date']]
 
             weights_df = self.apply_risk_limits(weights_df)
